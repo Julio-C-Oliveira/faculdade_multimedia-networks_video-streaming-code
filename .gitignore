@@ -1,0 +1,3 @@
+# Elimina os arquivos de cache:
+__pycache__
+cache*
