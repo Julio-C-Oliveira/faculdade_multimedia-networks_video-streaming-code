@@ -1,5 +1,5 @@
-from Tkinter import *
-import tkMessageBox
+from tkinter import *
+from tkinter import messagebox
 from PIL import Image, ImageTk
 import socket, threading, sys, traceback, os
 
@@ -18,6 +18,7 @@ class Client:
 	PLAY = 1
 	PAUSE = 2
 	TEARDOWN = 3
+	DESCRIBE = 4
 	
 	# Initiation..
 	def __init__(self, master, serveraddr, serverport, rtpport, filename):
@@ -60,7 +61,13 @@ class Client:
 		self.teardown["text"] = "Teardown"
 		self.teardown["command"] =  self.exitClient
 		self.teardown.grid(row=1, column=3, padx=2, pady=2)
-		
+
+		# Create Describe button
+		self.describe = Button(self.master, width=20, padx=3, pady=3)
+		self.describe["text"] = "Describe"
+		self.describe["command"] = self.describeMovie
+		self.describe.grid(row=1, column=4, padx=2, pady=2)
+
 		# Create a label to display the movie
 		self.label = Label(self.master, height=19)
 		self.label.grid(row=0, column=0, columnspan=4, sticky=W+E+N+S, padx=5, pady=5) 
@@ -89,6 +96,20 @@ class Client:
 			self.playEvent = threading.Event()
 			self.playEvent.clear()
 			self.sendRtspRequest(self.PLAY)
+
+	def describeMovie(self):
+		self.sendRtspRequest(self.DESCRIBE)
+
+	def handleDescribe(self, lines):
+		print("\n=== SDP Information Received ===")
+		try:
+			empty_index = lines.index("")
+		except ValueError:
+			empty_index = len(lines)
+
+		sdp_lines = lines[empty_index+1:]
+		print("\n".join(sdp_lines))
+
 	
 	def listenRtp(self):		
 		"""Listen for RTP packets."""
@@ -100,7 +121,7 @@ class Client:
 					rtpPacket.decode(data)
 					
 					currFrameNbr = rtpPacket.seqNum()
-					print "Current Seq Num: " + str(currFrameNbr)
+					print("Current Seq Num: " + str(currFrameNbr))
 										
 					if currFrameNbr > self.frameNbr: # Discard the late packet
 						self.frameNbr = currFrameNbr
@@ -113,9 +134,14 @@ class Client:
 				# Upon receiving ACK for TEARDOWN request,
 				# close the RTP socket
 				if self.teardownAcked == 1:
-					self.rtpSocket.shutdown(socket.SHUT_RDWR)
-					self.rtpSocket.close()
-					break
+					try:
+						self.rtpSocket.shutdown(socket.SHUT_RDWR)
+					except OSError:
+						pass 
+					try:
+						self.rtpSocket.close()
+					except OSError:
+						pass
 					
 	def writeFrame(self, data):
 		"""Write the received frame to a temp image file. Return the image file."""
@@ -138,7 +164,7 @@ class Client:
 		try:
 			self.rtspSocket.connect((self.serverAddr, self.serverPort))
 		except:
-			tkMessageBox.showwarning('Connection Failed', 'Connection to \'%s\' failed.' %self.serverAddr)
+			messagebox.showwarning('Connection Failed', 'Connection to \'%s\' failed.' %self.serverAddr)
 	
 	def sendRtspRequest(self, requestCode):
 		"""Send RTSP request to the server."""	
@@ -157,6 +183,20 @@ class Client:
 			
 			# Keep track of the sent request.
 			# self.requestSent = ...
+
+			# Inicia a thread que vai receber respostas RTSP
+			threading.Thread(target=self.recvRtspReply).start()
+
+			# Incrementa sequência RTSP
+			self.rtspSeq = self.rtspSeq + 1
+
+			# Monta a requisição SETUP
+			request = f"SETUP {self.fileName} RTSP/1.0\n" \
+					f"CSeq: {self.rtspSeq}\n" \
+					f"Transport: RTP/UDP; client_port= {self.rtpPort}\n"
+
+			# Guarda qual foi a requisição enviada
+			self.requestSent = self.SETUP
 		
 		# Play request
 		elif requestCode == self.PLAY and self.state == self.READY:
@@ -168,7 +208,15 @@ class Client:
 			
 			# Keep track of the sent request.
 			# self.requestSent = ...
-		
+
+			self.rtspSeq += 1
+
+			request = f"PLAY {self.fileName} RTSP/1.0\n" \
+					f"CSeq: {self.rtspSeq}\n" \
+					f"Session: {self.sessionId}\n"
+
+			self.requestSent = self.PLAY
+
 		# Pause request
 		elif requestCode == self.PAUSE and self.state == self.PLAYING:
 			# Update RTSP sequence number.
@@ -180,6 +228,14 @@ class Client:
 			# Keep track of the sent request.
 			# self.requestSent = ...
 			
+			self.rtspSeq += 1
+
+			request = f"PAUSE {self.fileName} RTSP/1.0\n" \
+					f"CSeq: {self.rtspSeq}\n" \
+					f"Session: {self.sessionId}\n"
+
+			self.requestSent = self.PAUSE
+
 		# Teardown request
 		elif requestCode == self.TEARDOWN and not self.state == self.INIT:
 			# Update RTSP sequence number.
@@ -190,13 +246,34 @@ class Client:
 			
 			# Keep track of the sent request.
 			# self.requestSent = ...
+			
+			self.rtspSeq += 1
+
+			request = f"TEARDOWN {self.fileName} RTSP/1.0\n" \
+					f"CSeq: {self.rtspSeq}\n" \
+					f"Session: {self.sessionId}\n"
+
+			self.requestSent = self.TEARDOWN
+
+		elif requestCode == self.DESCRIBE and self.state != self.INIT:
+			self.rtspSeq += 1
+
+			request = f"DESCRIBE {self.fileName} RTSP/1.0\n" \
+              f"CSeq: {self.rtspSeq}\n" \
+              f"Session: {self.sessionId}\n" \
+              f"Accept: application/sdp\n"
+
+			self.requestSent = self.DESCRIBE
+
 		else:
 			return
 		
 		# Send the RTSP request using rtspSocket.
 		# ...
+
+		self.rtspSocket.send(request.encode())
 		
-		print '\nData sent:\n' + request
+		print('\nData sent:\n' + request)
 	
 	def recvRtspReply(self):
 		"""Receive RTSP reply from the server."""
@@ -208,18 +285,28 @@ class Client:
 			
 			# Close the RTSP socket upon requesting Teardown
 			if self.requestSent == self.TEARDOWN:
-				self.rtspSocket.shutdown(socket.SHUT_RDWR)
-				self.rtspSocket.close()
+				try:
+					self.rtspSocket.shutdown(socket.SHUT_RDWR)
+				except OSError:
+					pass
+				try:
+					self.rtspSocket.close()
+				except OSError:
+					pass
 				break
 	
 	def parseRtspReply(self, data):
 		"""Parse the RTSP reply from the server."""
-		lines = data.split('\n')
+		lines = data.decode().split('\n')
 		seqNum = int(lines[1].split(' ')[1])
 		
 		# Process only if the server reply's sequence number is the same as the request's
 		if seqNum == self.rtspSeq:
-			session = int(lines[2].split(' ')[1])
+			session = None
+			for line in lines:
+				if line.startswith("Session:"):
+					session = int(line.split(' ')[1])
+					break
 			# New RTSP session ID
 			if self.sessionId == 0:
 				self.sessionId = session
@@ -232,23 +319,29 @@ class Client:
 						# TO COMPLETE
 						#-------------
 						# Update RTSP state.
-						# self.state = ...
+						self.state = self.READY
 						
 						# Open RTP port.
 						self.openRtpPort() 
 					elif self.requestSent == self.PLAY:
-						# self.state = ...
+						self.state = self.PLAYING
+			
 					elif self.requestSent == self.PAUSE:
-						# self.state = ...
+						self.state = self.READY
 						
 						# The play thread exits. A new thread is created on resume.
 						self.playEvent.set()
+						
 					elif self.requestSent == self.TEARDOWN:
-						# self.state = ...
+						self.state = self.INIT
 						
 						# Flag the teardownAcked to close the socket.
 						self.teardownAcked = 1 
-	
+					
+					elif self.requestSent == self.DESCRIBE:
+						self.handleDescribe(lines)
+						return
+
 	def openRtpPort(self):
 		"""Open RTP socket binded to a specified port."""
 		#-------------
@@ -260,16 +353,25 @@ class Client:
 		# Set the timeout value of the socket to 0.5sec
 		# ...
 		
+		import socket
+
+		# Create UDP socket
+		self.rtpSocket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+		# Set timeout
+		self.rtpSocket.settimeout(0.5)
+
 		try:
 			# Bind the socket to the address using the RTP port given by the client user
 			# ...
+			self.rtpSocket.bind(('', self.rtpPort))
 		except:
-			tkMessageBox.showwarning('Unable to Bind', 'Unable to bind PORT=%d' %self.rtpPort)
+			messagebox.showwarning('Unable to Bind', f'Unable to bind PORT={self.rtpPort}')
 
 	def handler(self):
 		"""Handler on explicitly closing the GUI window."""
 		self.pauseMovie()
-		if tkMessageBox.askokcancel("Quit?", "Are you sure you want to quit?"):
+		if messagebox.askokcancel("Quit?", "Are you sure you want to quit?"):
 			self.exitClient()
 		else: # When the user presses cancel, resume playing.
 			self.playMovie()
